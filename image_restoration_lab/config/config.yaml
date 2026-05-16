@@ -1,0 +1,56 @@
+# 图像修复实验配置文件
+
+data:
+  # 数据集根目录（自行修改为实际路径）
+  div2k_root: "./data/div2k"
+  processed_root: "./data/processed_div2k_light"
+
+  # 图像参数
+  image_size: 256
+  # 每张原图生成的损坏版本数
+  variants_per_image: 3
+
+  # 训练/验证集划分
+  train_split: 0.8
+
+  # Mask 面积分布（增加小/中面积 mask）
+  mask_ratios:
+    - [0.003, 0.012, 0.35]   # [min, max, probability]
+    - [0.012, 0.025, 0.40]
+    - [0.025, 0.050, 0.20]
+    - [0.050, 0.080, 0.05]
+
+# U-Net 训练参数
+unet:
+  image_size: 256
+  batch_size: 16
+  epochs: 150
+  lr: 1.0e-4
+  lr_min: 1.0e-6
+  # 损失权重
+  loss_l1_weight: 1.0
+  loss_perceptual_weight: 0.05
+  # 每 N 个 epoch 保存 checkpoint
+  save_every: 10
+
+# LaMa 训练参数
+lama:
+  image_size: 256
+  batch_size: 4
+  epochs: 100
+  lr: 3.0e-5
+  # 损失权重
+  loss_hole_weight: 6.0
+  loss_valid_weight: 1.0
+  loss_perceptual_weight: 0.1
+  loss_style_weight: 250.0
+  loss_gan_weight: 0.1
+
+# 通用训练参数
+training:
+  num_workers: 4
+  seed: 42
+  # 验证频率（每 N 个 epoch）
+  val_every: 5
+  # 早停 patience
+  early_stop_patience: 20

@@ -1,0 +1,36 @@
+# Python environments
+.conda/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+dist/
+build/
+.pip-cache/
+.tmp/
+
+# Data & results (large files)
+data/
+results/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Claude
+.claude/
+
+# Conda
+.python-version
