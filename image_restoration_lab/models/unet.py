@@ -59,7 +59,10 @@ class PartialConv2d(nn.Module):
             )
 
         # 缩放因子：mask_out / slide_winsize 表示该位置有效像素占比
-        scale = self.slide_winsize / (mask_out + 1e-8)
+        # clamp 防止全-hole窗口时 scale 溢出（mask_out=0 → scale=9e8）
+        eps = 1e-6
+        scale = self.slide_winsize / (mask_out + eps)
+        scale = torch.clamp(scale, max=self.slide_winsize)
         out = out * scale
 
         # 更新 mask：如果有任何有效输入，输出位置变为有效
@@ -203,7 +206,10 @@ class PartialConvUNet(nn.Module):
         d1, dm1 = self.dec1(d2, dm2, inp, m)
 
         # 输出层
-        out = self.output_conv(torch.cat([d1, inp], dim=1))
-        out = torch.sigmoid(out)
+        raw = self.output_conv(torch.cat([d1, inp], dim=1))
+        raw = torch.sigmoid(raw)
+
+        # mask-based blending: 有效区域保留原图，hole 区域用模型预测
+        out = raw * (1.0 - mask) + x * mask
 
         return out

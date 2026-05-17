@@ -1,9 +1,9 @@
 """LaMa (Large Mask Inpainting) 训练脚本。
 
 支持：
-- 从预训练权重初始化和微调
+- 多数据集 (ConcatDataset via --data_roots)
 - WGAN-GP 对抗训练
-- DIV2K 单阶段训练
+- Per-region PSNR 监控
 """
 
 import os
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, ConcatDataset
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -79,7 +79,6 @@ class LaMaTrainer(BaseTrainer):
             damaged = damaged.to(self.device)
             mask = mask.to(self.device)
             clean = clean.to(self.device)
-            B = damaged.shape[0]
 
             # === 训练判别器 ===
             self.d_optimizer.zero_grad()
@@ -90,7 +89,6 @@ class LaMaTrainer(BaseTrainer):
             d_real = self.discriminator(clean, mask)
             d_fake = self.discriminator(fake.detach(), mask)
 
-            # WGAN 损失 + 梯度惩罚
             gp = self._gradient_penalty(clean, fake.detach(), mask)
             d_loss = d_fake.mean() - d_real.mean() + 10.0 * gp
             d_loss.backward()
@@ -98,13 +96,12 @@ class LaMaTrainer(BaseTrainer):
 
             d_losses.append(d_loss.item())
 
-            # === 训练生成器（每 1 步判别器后训练） ===
+            # === 训练生成器 ===
             self.g_optimizer.zero_grad()
 
             pred = self.model(damaged, mask)
             recon_loss, loss_dict = self.criterion(pred, clean, mask)
 
-            # GAN 损失
             d_fake_for_g = self.discriminator(pred, mask)
             g_gan_loss = -d_fake_for_g.mean()
 
@@ -115,7 +112,6 @@ class LaMaTrainer(BaseTrainer):
             g_losses.append(g_loss.item())
             pbar.set_postfix({'G': f'{g_loss.item():.4f}', 'D': f'{d_loss.item():.4f}'})
 
-            # 每 10 步记录 loss 到 TensorBoard
             if i % 10 == 0:
                 self.global_step += 1
                 self.writer.add_scalar('train/g_loss_step', g_loss.item(), self.global_step)
@@ -128,6 +124,8 @@ class LaMaTrainer(BaseTrainer):
     def validate(self):
         self.model.eval()
         total_psnr = 0.0
+        total_hole_psnr = 0.0
+        total_valid_psnr = 0.0
         num_samples = 0
 
         for damaged, mask, clean in self.val_loader:
@@ -140,10 +138,17 @@ class LaMaTrainer(BaseTrainer):
 
             for i in range(pred.shape[0]):
                 total_psnr += self.compute_psnr(pred[i], clean[i]).item()
+                hole_psnr, valid_psnr = self.compute_psnr_masked(
+                    pred[i:i+1], clean[i:i+1], mask[i:i+1])
+                total_hole_psnr += hole_psnr.item()
+                total_valid_psnr += valid_psnr.item()
                 num_samples += 1
 
+        n = num_samples if num_samples > 0 else 1
         return {
-            'psnr': total_psnr / num_samples if num_samples > 0 else 0,
+            'psnr': total_psnr / n,
+            'psnr_hole': total_hole_psnr / n,
+            'psnr_valid': total_valid_psnr / n,
         }
 
     def train(self, num_epochs):
@@ -174,6 +179,9 @@ class LaMaTrainer(BaseTrainer):
                 self.g_scheduler.step(val_metrics['psnr'])
                 self.d_scheduler.step(val_metrics['psnr'])
 
+                # 保存验证样本
+                self.save_validation_samples(epoch)
+
             if (epoch + 1) % self.save_every == 0:
                 self.save_checkpoint(f'epoch_{epoch+1:04d}.pt')
 
@@ -187,8 +195,10 @@ class LaMaTrainer(BaseTrainer):
 
 def main():
     parser = argparse.ArgumentParser(description="Train LaMa for Image Inpainting")
-    parser.add_argument("--data_root", type=str, required=True,
-                        help="Processed training data root")
+    parser.add_argument("--data_root", type=str, default=None,
+                        help="Processed training data root (single dataset)")
+    parser.add_argument("--data_roots", type=str, default=None,
+                        help="Comma-separated processed dataset roots (multi-dataset)")
     parser.add_argument("--image_size", type=int, default=256)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=80)
@@ -197,20 +207,43 @@ def main():
     parser.add_argument("--resume", type=str, default=None,
                         help="Resume from checkpoint")
     parser.add_argument("--gan_weight", type=float, default=0.1)
+    parser.add_argument("--hole_weight", type=float, default=6.0)
+    parser.add_argument("--valid_weight", type=float, default=1.0)
+    parser.add_argument("--perceptual_weight", type=float, default=0.1)
+    parser.add_argument("--style_weight", type=float, default=250.0)
     parser.add_argument("--stage", type=str, default='div2k',
-                        choices=['div2k'],
                         help="Training stage name (used in logs)")
     args = parser.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Using device: {device}")
 
-    # 数据集
-    train_dataset = InpaintingDataset(
-        os.path.join(args.data_root, 'train'), image_size=args.image_size, augment=True)
-    val_dataset = InpaintingDataset(
-        os.path.join(args.data_root, 'val'), image_size=args.image_size, augment=False)
+    # 数据集: 支持单路径或逗号分隔多路径
+    if args.data_roots:
+        roots = [r.strip() for r in args.data_roots.split(',')]
+    elif args.data_root:
+        roots = [args.data_root]
+    else:
+        parser.error("Either --data_root or --data_roots must be specified")
 
+    train_datasets = []
+    val_datasets = []
+    for r in roots:
+        train_path = os.path.join(r, 'train')
+        val_path = os.path.join(r, 'val')
+        if os.path.isdir(train_path):
+            train_datasets.append(InpaintingDataset(train_path, image_size=args.image_size, augment=True))
+        if os.path.isdir(val_path):
+            val_datasets.append(InpaintingDataset(val_path, image_size=args.image_size, augment=False))
+
+    if not train_datasets:
+        print("ERROR: No train datasets found")
+        return
+
+    train_dataset = ConcatDataset(train_datasets) if len(train_datasets) > 1 else train_datasets[0]
+    val_dataset = ConcatDataset(val_datasets) if len(val_datasets) > 1 else val_datasets[0]
+
+    print(f"Datasets: {', '.join(roots)}")
     print(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}")
 
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size,
@@ -228,6 +261,10 @@ def main():
     trainer = LaMaTrainer(
         model, discriminator, train_loader, val_loader, device=device,
         lr=args.lr, gan_weight=args.gan_weight,
+        hole_weight=args.hole_weight,
+        valid_weight=args.valid_weight,
+        perceptual_weight=args.perceptual_weight,
+        style_weight=args.style_weight,
         log_dir=f'results/logs/lama_{args.stage}',
         checkpoint_dir=f'results/checkpoints/lama_{args.stage}',
     )

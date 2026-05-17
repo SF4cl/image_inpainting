@@ -11,8 +11,8 @@ build/
 .pip-cache/
 .tmp/
 
-# Data & results (large files)
-data/
+# Data & results (large files, root level only)
+/data/
 results/
 
 # IDE
@@ -34,3 +34,4 @@ Thumbs.db
 
 # Conda
 .python-version
+image_restoration_lab/data/div2k/

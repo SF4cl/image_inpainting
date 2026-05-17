@@ -2,9 +2,10 @@
 
 import os
 import torch
+import numpy as np
+from PIL import Image
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
-from tqdm import tqdm
 
 
 class BaseTrainer:
@@ -56,6 +57,55 @@ class BaseTrainer:
             return 100.0
         return 20 * torch.log10(1.0 / torch.sqrt(mse))
 
+    def compute_psnr_masked(self, pred, target, mask):
+        """计算 hole 和 valid 区域的分别 PSNR。
+
+        Args:
+            pred, target: (B, 3, H, W), mask: (B, 1, H, W) 1=valid, 0=hole
+
+        Returns:
+            hole_psnr, valid_psnr
+        """
+        hole_region = 1.0 - mask
+        hole_count = hole_region.sum() + 1e-8
+        valid_count = mask.sum() + 1e-8
+
+        hole_mse = ((pred - target) ** 2 * hole_region).sum() / hole_count
+        valid_mse = ((pred - target) ** 2 * mask).sum() / valid_count
+
+        hole_psnr = 20 * torch.log10(1.0 / torch.sqrt(hole_mse + 1e-10))
+        valid_psnr = 20 * torch.log10(1.0 / torch.sqrt(valid_mse + 1e-10))
+        return hole_psnr, valid_psnr
+
+    def save_validation_samples(self, epoch, output_dir='results/samples'):
+        """保存一批验证样本的对比图。"""
+        os.makedirs(output_dir, exist_ok=True)
+        self.model.eval()
+
+        try:
+            damaged, mask, clean = next(iter(self.val_loader))
+        except StopIteration:
+            return
+
+        damaged = damaged.to(self.device)
+        mask = mask.to(self.device)
+        clean = clean.to(self.device)
+
+        with torch.no_grad():
+            pred = self.model(damaged, mask)
+        pred = torch.clamp(pred, 0, 1)
+
+        # 保存最多 4 个样本
+        num = min(4, damaged.shape[0])
+        for i in range(num):
+            d_img = (damaged[i].cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+            p_img = (pred[i].cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+            c_img = (clean[i].cpu().permute(1, 2, 0).numpy() * 255).astype(np.uint8)
+
+            grid = np.concatenate([d_img, p_img, c_img], axis=1)
+            Image.fromarray(grid).save(
+                os.path.join(output_dir, f'epoch_{epoch+1:04d}_sample_{i+1}.png'))
+
     def train(self, num_epochs):
         """完整训练循环。"""
         for epoch in range(self.current_epoch, num_epochs):
@@ -85,6 +135,9 @@ class BaseTrainer:
                     self.best_epoch = epoch
                     self.save_checkpoint('best.pt')
 
+                # 保存验证样本
+                self.save_validation_samples(epoch)
+
             # 保存 checkpoint
             if (epoch + 1) % self.save_every == 0:
                 self.save_checkpoint(f'epoch_{epoch+1:04d}.pt')
@@ -106,10 +159,11 @@ class BaseTrainer:
             'best_epoch': self.best_epoch,
         }, path)
 
-    def load_checkpoint(self, path):
+    def load_checkpoint(self, path, reset_epoch=True):
         checkpoint = torch.load(path, map_location=self.device)
         self.model.load_state_dict(checkpoint['model_state_dict'])
-        self.current_epoch = checkpoint.get('epoch', 0) + 1
+        if not reset_epoch:
+            self.current_epoch = checkpoint.get('epoch', 0) + 1
         self.best_psnr = checkpoint.get('best_psnr', 0.0)
         self.best_epoch = checkpoint.get('best_epoch', 0)
         print(f"Loaded checkpoint from {path} (epoch {checkpoint['epoch']}, PSNR {self.best_psnr:.2f})")

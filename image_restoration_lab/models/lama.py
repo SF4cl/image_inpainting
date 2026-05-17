@@ -97,7 +97,10 @@ class LaMaInpainting(nn.Module):
         f_up = self.up2(f_up)
 
         # 输出
-        out = self.conv_out(f_up)
+        raw = self.conv_out(f_up)
+
+        # mask-based blending: 有效区域保留原图，hole 区域用模型预测
+        out = raw * (1.0 - mask) + x * mask
 
         return out
 
