@@ -39,14 +39,14 @@ class FourierUnit(nn.Module):
         # RFFT (实数 FFT) -> (B, C, H, W//2+1) 复数
         x_fft = torch.fft.rfft2(x, norm='ortho')
 
-        # 频域卷积：逐元素复乘
+        # 频域卷积：分组逐元素复乘
         x_fft = x_fft.reshape(B, self.groups, C // self.groups, H, W // 2 + 1)
-        weight = torch.view_as_complex(self.conv_weight)  # [out, in/groups]
-        weight = weight.view(1, self.groups, weight.shape[0], weight.shape[1], 1, 1)
-        weight = weight.expand(B, self.groups, -1, -1, H, W // 2 + 1)
-
-        # 矩阵乘法：sum over in_ch dimension
-        x_fft = torch.einsum('bgchw,gkchw->bgkhw', x_fft, weight.to(x_fft.dtype))
+        weight = torch.view_as_complex(self.conv_weight)  # [out_C, in_C_per_group]
+        out_per_group = weight.shape[0] // self.groups
+        weight = weight.view(self.groups, out_per_group, weight.shape[1])  # [groups, k, c]
+        # x_fft: [B, groups, c, H, W_freq], weight: [groups, k, c]
+        # contract over c: sum_c x[b,g,c,h,w] * w[g,k,c] -> [B, groups, k, H, W_freq]
+        x_fft = torch.einsum('bgchw,gkc->bgkhw', x_fft, weight.to(x_fft.dtype))
 
         x_fft = x_fft.reshape(B, -1, H, W // 2 + 1)
 
@@ -69,9 +69,9 @@ class SpectralTransform(nn.Module):
         else:
             self.downsample = nn.Identity()
 
-        self.fourier_unit = FourierUnit(in_channels, in_channels // 2)
-        self.conv1 = nn.Conv2d(in_channels, out_channels // 2, 1, bias=False)
-        self.bn = nn.BatchNorm2d(out_channels // 2)
+        self.fourier_unit = FourierUnit(in_channels, in_channels)
+        self.conv1 = nn.Conv2d(in_channels, out_channels, 1, bias=False)
+        self.bn = nn.BatchNorm2d(out_channels)
         self.relu = nn.ReLU(inplace=True)
 
     def forward(self, x):
